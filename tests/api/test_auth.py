@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.routing import BaseRoute, Route
 
-from app.auth import COOKIE_NAME, PUBLIC_ROUTE, SESSION_SECONDS, Auth, is_public, safe_next
+from app.auth import COOKIE_NAME, PUBLIC_ROUTE, SESSION_SECONDS, Auth, LoginThrottle, is_public, safe_next
 from app.config import Settings
 from app.dependencies import get_carrier_service, get_rules
 from app.main import create_app
@@ -334,3 +334,86 @@ def test_one_segment_app_routes_stay_locked_although_carrier_pages_are_public(an
         response = anonymous.get(path)
         assert response.status_code == 303 and response.headers["location"].startswith("/login"), path
     assert anonymous.post("/m-logistics").status_code in (401, 303, 405)  # only GET is public
+
+
+# --- Login attempt limit (5 wrong passwords -> 15 minutes) ----------------------------------------------------------
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def throttled_client(clock: Clock, address: str = "203.0.113.7") -> TestClient:
+    app = app_with_carriers()
+    app.state.login_throttle = LoginThrottle(clock=clock)
+    return TestClient(app, follow_redirects=False, client=(address, 50000))
+
+
+def wrong(client: TestClient) -> int:
+    return client.post("/login", data={"email": TEST_EMAIL, "password": "nope"}).status_code
+
+
+def test_the_fifth_wrong_password_locks_the_login_for_15_minutes() -> None:
+    clock = Clock()
+    client = throttled_client(clock)
+
+    assert [wrong(client) for _ in range(4)] == [401] * 4
+    locked = client.post("/login", data={"email": TEST_EMAIL, "password": "nope"})
+
+    assert locked.status_code == 429 and locked.headers["retry-after"] == "900"
+    assert "Giriş deneme sınırına ulaştınız (5 hatalı deneme). Lütfen 15 dakika sonra tekrar deneyin." in locked.text
+
+
+def test_while_locked_even_the_right_password_is_refused_until_the_time_is_up() -> None:
+    clock = Clock()
+    client = throttled_client(clock)
+    for _ in range(5):
+        wrong(client)
+
+    clock.now += 4 * 60
+    refused = client.post("/login", data={"email": TEST_EMAIL, "password": TEST_PASSWORD})
+    assert refused.status_code == 429 and "Lütfen 11 dakika sonra tekrar deneyin." in refused.text
+    assert COOKIE_NAME not in client.cookies
+    assert "Giriş deneme sınırına ulaştınız" in client.get("/login").text  # the page says so before the next try
+
+    clock.now += 11 * 60
+    assert client.post("/login", data={"email": TEST_EMAIL, "password": TEST_PASSWORD}).status_code == 303
+
+
+def test_a_successful_login_clears_the_count_and_old_failures_expire() -> None:
+    clock = Clock()
+    client = throttled_client(clock)
+    for _ in range(4):
+        wrong(client)
+    client.post("/login", data={"email": TEST_EMAIL, "password": TEST_PASSWORD})
+    client.cookies.clear()
+    assert [wrong(client) for _ in range(4)] == [401] * 4  # counting starts again
+
+    clock.now += 15 * 60  # those four are older than the window now
+    assert wrong(client) == 401
+
+
+def test_the_limit_is_per_address() -> None:
+    throttle = LoginThrottle(clock=Clock())
+    for _ in range(5):
+        throttle.failed("203.0.113.7")
+
+    assert throttle.retry_after("203.0.113.7") == 900
+    assert throttle.retry_after("198.51.100.2") == 0
+
+
+def test_http_basic_counts_as_a_login_attempt() -> None:
+    client = throttled_client(Clock())
+    for _ in range(4):
+        assert client.get("/api/v1/carriers", headers=basic(TEST_EMAIL, "nope")).status_code == 401
+
+    locked = client.get("/api/v1/carriers", headers=basic(TEST_EMAIL, "nope"))
+    right = client.get("/api/v1/carriers", headers=basic(TEST_EMAIL, TEST_PASSWORD))
+
+    assert locked.status_code == 429 and locked.json()["error"] == "TOO_MANY_LOGIN_ATTEMPTS"
+    assert right.status_code == 429  # the page and the API share the limit
+    assert wrong(client) == 429

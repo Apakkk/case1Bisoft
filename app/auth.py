@@ -8,6 +8,9 @@ Pages show locked links to the rest while logged out (`is_logged_in`).
 Browsers log in on /login and get a signed cookie (stdlib HMAC, no server-side store). API clients may send
 the same credentials as HTTP Basic instead (curl -u, scripts/run_case_orders.py). New routes are protected
 without doing anything: the allowlist is the only way out.
+
+Wrong passwords are limited per client address (`LoginThrottle`): after 5 failures, on the login page or as HTTP
+Basic, that address may not try again for 15 minutes, even with the right password.
 """
 
 import base64
@@ -15,8 +18,11 @@ import binascii
 import hashlib
 import hmac
 import logging
+import math
 import secrets
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
 
@@ -35,6 +41,8 @@ LOGIN_PATH = "/login"
 # "/": the showroom is the public front page. /health: the Docker healthcheck has no login.
 PUBLIC_PATHS = frozenset({"/", "/health", LOGIN_PATH, "/logout"})
 PUBLIC_PREFIXES = ("/static/",)
+MAX_FAILED_LOGINS = 5
+LOCKOUT_SECONDS = 15 * 60
 PUBLIC_ROUTE = "showroom_carrier"  # GET /{slug}, added on the app itself (home_controller.register_carrier_pages)
 API_PREFIX = "/api/"
 
@@ -101,6 +109,74 @@ class Auth:
         return _b64encode(hmac.new(self.secret, payload.encode(), hashlib.sha256).digest())
 
 
+class LoginThrottle:
+    """Failed logins per client address, in memory (one app process; a restart forgets them).
+
+    Failures count within the lockout window; the one that reaches the limit locks the address for the whole window.
+    A successful login clears the address. Old entries are dropped as they expire, so the memory stays bounded.
+    """
+
+    def __init__(
+        self,
+        max_failures: int = MAX_FAILED_LOGINS,
+        lockout_seconds: float = LOCKOUT_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_failures = max_failures
+        self.lockout_seconds = lockout_seconds
+        self._clock = clock
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def retry_after(self, key: str) -> int:
+        """Seconds until this address may try again; 0 when it is not locked."""
+        with self._lock:
+            return self._wait(key, self._clock())
+
+    def failed(self, key: str) -> int:
+        """Record a wrong password; returns the wait if this failure locked the address, else 0."""
+        with self._lock:
+            now = self._clock()
+            self._forget_expired(now)
+            recent = [t for t in self._failures.get(key, []) if now - t < self.lockout_seconds]
+            recent.append(now)
+            if len(recent) >= self.max_failures:
+                self._failures.pop(key, None)
+                self._locked_until[key] = now + self.lockout_seconds
+                return self._wait(key, now)
+            self._failures[key] = recent
+            return 0
+
+    def succeeded(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)
+
+    def _wait(self, key: str, now: float) -> int:
+        until = self._locked_until.get(key)
+        return math.ceil(until - now) if until is not None and until > now else 0
+
+    def _forget_expired(self, now: float) -> None:
+        for key in [k for k, until in self._locked_until.items() if until <= now]:
+            del self._locked_until[key]
+        for key in [k for k, times in self._failures.items() if now - times[-1] >= self.lockout_seconds]:
+            del self._failures[key]
+
+
+def locked_message(seconds: int) -> str:
+    minutes = max(1, math.ceil(seconds / 60))
+    return (
+        f"Giriş deneme sınırına ulaştınız ({MAX_FAILED_LOGINS} hatalı deneme). "
+        f"Lütfen {minutes} dakika sonra tekrar deneyin."
+    )
+
+
+def client_key(request: Request) -> str:
+    """The client address; behind Caddy, uvicorn's proxy headers make it the visitor's, not the proxy's."""
+    return request.client.host if request.client else "unknown"
+
+
 def is_public(path: str) -> bool:
     return path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES)
 
@@ -152,18 +228,36 @@ def _refuse(request: Request) -> Response:
     return RedirectResponse(login_url(request.url.path + (f"?{query}" if query else "")), status_code=303)
 
 
+def _too_many_attempts(seconds: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"error": "TOO_MANY_LOGIN_ATTEMPTS", "detail": locked_message(seconds)},
+        headers={"Retry-After": str(seconds)},
+    )
+
+
 def install_auth(app: FastAPI, auth: Auth) -> None:
     app.state.auth = auth
+    app.state.login_throttle = LoginThrottle()
 
     @app.middleware("http")
     async def require_login(request: Request, call_next: RequestResponseEndpoint) -> Response:
         path = request.url.path
-        if (
-            is_public(path)
-            or auth.is_valid(request.cookies.get(COOKIE_NAME))
-            or (path.startswith(API_PREFIX) and auth.basic_ok(request.headers.get("Authorization")))
-            or is_public_route(request)
-        ):
+        if is_public(path) or auth.is_valid(request.cookies.get(COOKIE_NAME)):
+            return await call_next(request)
+        header = request.headers.get("Authorization")
+        if path.startswith(API_PREFIX) and header:
+            # HTTP Basic is a password attempt too: the same limit as the login page, so it is no way around it.
+            throttle = get_throttle(request)
+            key = client_key(request)
+            if wait := throttle.retry_after(key):
+                return _too_many_attempts(wait)
+            if auth.basic_ok(header):
+                throttle.succeeded(key)
+                return await call_next(request)
+            if wait := throttle.failed(key):
+                return _too_many_attempts(wait)
+        if is_public_route(request):
             return await call_next(request)
         return _refuse(request)
 
@@ -171,6 +265,11 @@ def install_auth(app: FastAPI, auth: Auth) -> None:
 def get_auth(request: Request) -> Auth:
     auth: Auth = request.app.state.auth
     return auth
+
+
+def get_throttle(request: Request) -> LoginThrottle:
+    throttle: LoginThrottle = request.app.state.login_throttle
+    return throttle
 
 
 def is_logged_in(request: Request) -> bool:
